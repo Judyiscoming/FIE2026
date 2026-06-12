@@ -16,6 +16,7 @@ PROMPTS_DIR = Path(__file__).resolve().parent / "prompts"
 DEFAULT_PROMPT_PATH = PROMPTS_DIR / "prompt_1" / "prompt_1.md"
 OUTPUT_DIR = Path("output")
 REQUIRED_ENV_VARS = ("OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_MODEL")
+MAX_WORKERS_ENV_VAR = "MAX_WORKERS"
 
 
 @dataclass(frozen=True)
@@ -55,14 +56,14 @@ def get_api_settings():
 
 def get_max_workers(default=10):
     load_dotenv()
-    raw_value = os.environ.get("MAX_WORKERS", str(default))
+    raw_value = os.environ.get(MAX_WORKERS_ENV_VAR, str(default))
     try:
         max_workers = int(raw_value)
     except ValueError as exc:
-        raise RuntimeError("MAX_WORKERS 必须是正整数") from exc
+        raise RuntimeError(f"{MAX_WORKERS_ENV_VAR} 必须是正整数") from exc
 
     if max_workers < 1:
-        raise RuntimeError("MAX_WORKERS 必须大于 0")
+        raise RuntimeError(f"{MAX_WORKERS_ENV_VAR} 必须大于 0")
     return max_workers
 
 
