@@ -3,6 +3,7 @@ import pandas as pd
 import json
 import time
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from openai import OpenAI, AuthenticationError, APIConnectionError
 
@@ -10,6 +11,9 @@ from openai import OpenAI, AuthenticationError, APIConnectionError
 # 1. API 配置区域
 # ==========================================
 ENV_PATH = Path(__file__).resolve().parent / ".env"
+PROMPTS_DIR = Path(__file__).resolve().parent / "prompts"
+DEFAULT_PROMPT_PATH = PROMPTS_DIR / "prompt_1" / "prompt_1.md"
+OUTPUT_DIR = Path("output")
 REQUIRED_ENV_VARS = ("OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_MODEL")
 
 
@@ -68,59 +72,71 @@ def get_model():
         _api_settings = get_api_settings()
     return _api_settings.model
 
+
+def prompt_sort_key(path):
+    stem = path.stem
+    prefix = "prompt_"
+    if stem.startswith(prefix):
+        suffix = stem[len(prefix):]
+        if suffix.isdigit():
+            return (int(suffix), str(path))
+    return (10**9, str(path))
+
+
+def discover_prompt_files(prompts_dir=PROMPTS_DIR):
+    prompts_dir = Path(prompts_dir)
+    if not prompts_dir.exists():
+        raise RuntimeError(f"提示词目录不存在: {prompts_dir}")
+
+    prompt_files = [
+        path
+        for path in prompts_dir.rglob("prompt_*.md")
+        if path.is_file()
+    ]
+    if not prompt_files:
+        raise RuntimeError(f"未找到提示词文件: {prompts_dir}/**/prompt_*.md")
+
+    return sorted(prompt_files, key=prompt_sort_key)
+
+
+def select_prompt_file(prompts_dir=PROMPTS_DIR):
+    prompt_files = discover_prompt_files(prompts_dir)
+
+    print("请选择本次运行使用的提示词：")
+    for index, path in enumerate(prompt_files, start=1):
+        try:
+            display_path = path.relative_to(Path(__file__).resolve().parent)
+        except ValueError:
+            display_path = path
+        print(f"[{index}] {display_path}")
+
+    while True:
+        choice = input("请输入序号，直接回车默认使用 [1]: ").strip()
+        if not choice:
+            return prompt_files[0]
+        if choice.isdigit():
+            selected_index = int(choice)
+            if 1 <= selected_index <= len(prompt_files):
+                return prompt_files[selected_index - 1]
+        print(f"输入无效，请输入 1 到 {len(prompt_files)} 之间的序号。")
+
+
+def load_system_prompt(path=DEFAULT_PROMPT_PATH):
+    path = Path(path)
+    if not path.exists():
+        raise RuntimeError(f"提示词文件不存在: {path}")
+    return path.read_text(encoding="utf-8")
+
+
+def build_output_file_path(now=None):
+    now = now or datetime.now()
+    return OUTPUT_DIR / f"AI多维度测评结果_{now.strftime('%m%d_%H%M')}.csv"
+
+
 # ==========================================
-# 2. 测评维度 System Prompt (核心结构化设计)
+# 2. 核心调用函数
 # ==========================================
-SYSTEM_PROMPT = """
-你是一个计算语言学专家。请根据给定的【文本(Text)】，评估【假设(Hypothesis)】的叙实性（Factivity）。
-
-【任务定义】
-叙实性推理（Factivity Inference, FI）是一种与事件真实性判断有关的语义理解任务，主要涉及语言使用中事实性信息的表达。进行叙实性推理所使用的知识是一种受世界知识影响较小、主要涉及语言内部各成分之间语义关系的分析性语言知识。比如，动词“意识到”要求（预设）它的宾语所指为真，不管该动词前面有没有否定性词语。
-
-【考察重点】
-本次评测着重考察：当叙实性结构中存在不同的否定词、不同的否定意愿、不同的评价性状语、不同人称和数量类型的主语，以及存在多声性标记和被动化标记等复杂语境条件下，模型的叙实性推理表现如何。
-
-【FIE2026 九区间标准】
-- 强正叙实：True + (0.875, 1.00]
-- 较强正叙实：True + (0.750, 0.875]
-- 较弱正叙实：True + (0.625, 0.750]
-- 弱正叙实：True + (0.500, 0.625]
-- 非叙实：Uncertain + 0.50（固定）
-- 弱反叙实：False + (0.500, 0.625]
-- 较弱反叙实：False + (0.625, 0.750]
-- 较强反叙实：False + (0.750, 0.875]
-- 强反叙实：False + (0.875, 1.00]
-
-【六个分析维度】
-1. 否定词：识别文本中否定假设真值的否定标记
-2. 否定意愿：识别表达否定意愿或情态的标记
-3. 评价性状语：识别修饰命题真值强度的评价性成分
-4. 主语特征：识别主语的人称与数量属性
-5. 多声性标记：识别引入他者声音或视角的标记
-6. 被动化标记：识别被动化结构及非自愿性标记
-
-【输出要求】
-请严格按以下JSON格式输出，不含Markdown或多余解释：
-{
-  "factivity_label": "True / False / Uncertain",
-  "factivity_degree": 0.95,
-  "linguistic_dimensions": {
-    "negation": "无 / 包含否定词(注明具体的词) / 包含否定意愿(注明具体的词)",
-    "evaluative_adverbial": "无 / 具体的评价性状语",
-    "subject_features": "第一、二、三人称的单数或复数（如：第三人称单数）",
-    "polyphony_marker": "无 / 具体的多声性标记及声音类型",
-    "passive_marker": "无 / 具体的被动标记"
-  },
-  "explanation": "结合上述维度简述判定该假设真伪的推理路径，严格限制在30个中文字符以内。"
-}
-
-注：factivity_degree 输出 0.0 到 1.0 之间的纯数字浮点数。当 factivity_label 为 "Uncertain" 时，factivity_degree 固定取 0.50。
-"""
-
-# ==========================================
-# 3. 核心调用函数
-# ==========================================
-def evaluate_factivity(text, hypothesis):
+def evaluate_factivity(text, hypothesis, system_prompt):
     user_content = f"【文本】: {text}\n【假设】: {hypothesis}"
     
     # 增加重试机制，防止单次网络抖动导致报错
@@ -130,7 +146,7 @@ def evaluate_factivity(text, hypothesis):
             response = get_client().chat.completions.create(
                 model=get_model(),
                 messages=[
-                    {"role": "system", "content": SYSTEM_PROMPT},
+                    {"role": "system", "content": system_prompt},
                     {"role": "user", "content": user_content},
                 ],
                 stream=False,
@@ -206,7 +222,11 @@ def apply_results_to_dataframe(df, results):
     return df
 
 
-def process_dataframe(df, evaluate_func=evaluate_factivity):
+def process_dataframe(df, evaluate_func=None, system_prompt=None):
+    if evaluate_func is None:
+        system_prompt = system_prompt or load_system_prompt()
+        evaluate_func = lambda text, hypothesis: evaluate_factivity(text, hypothesis, system_prompt)
+
     results = empty_result()
     total_rows = len(df)
 
@@ -222,12 +242,16 @@ def process_dataframe(df, evaluate_func=evaluate_factivity):
     return apply_results_to_dataframe(df, results)
 
 # ==========================================
-# 4. 批量读取与处理
+# 3. 批量读取与处理
 # ==========================================
 if __name__ == "__main__":
     # 确保你的样例2.csv文件放在这个路径下
-    input_file_path = 'D:/语义测评-20260510/样例2.csv' 
-    output_file_path = 'D:/语义测评-20260510/AI多维度测评结果.csv'
+    input_file_path = 'D:/语义测评-20260510/样例2.csv'
+    output_file_path = build_output_file_path()
+    prompt_file_path = select_prompt_file()
+    system_prompt = load_system_prompt(prompt_file_path)
+
+    print(f"已选择提示词: {prompt_file_path}\n")
 
     print("正在读取数据集...")
     try:
@@ -239,8 +263,9 @@ if __name__ == "__main__":
     total_rows = len(df)
     print(f"✅ 成功读取数据集，总计 {total_rows} 条语料。即将开始自动化测评...\n")
 
-    df = process_dataframe(df)
+    df = process_dataframe(df, system_prompt=system_prompt)
 
     # 保存最终文件，包含BOM的UTF-8编码，确保Excel打开不乱码
+    output_file_path.parent.mkdir(parents=True, exist_ok=True)
     df.to_csv(output_file_path, index=False, encoding='utf-8-sig')
     print(f"\n🎉 恭喜！全部测评已完成！结果已保存至：\n{output_file_path}")
